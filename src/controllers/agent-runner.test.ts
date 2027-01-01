@@ -20,14 +20,17 @@ function createController(onChange?: () => void) {
 }
 
 describe('AgentRunnerController', () => {
+  let runs: AgentConfig[];
   let mockAgentRunYielded: AgentEvent[] = [];
 
   beforeEach(() => {
+    runs = [];
     mockAgentRunYielded = [];
 
     mock.module('../agent/agent.js', () => ({
       Agent: class MockAgent {
         static async create(config: AgentConfig) {
+          runs.push(config);
           return new MockAgent(config);
         }
 
@@ -171,6 +174,73 @@ describe('AgentRunnerController', () => {
   });
 
   describe('cancelExecution', () => {
+    test('a late done after interruption cannot submit queued prompts again', async () => {
+      const { controller } = createController();
+      const first = controller.runQuery('first');
+      await Bun.sleep(0);
+      expect(controller.pendingApproval).not.toBeNull();
+      const queue = runs[0].messageQueue!;
+      queue.enqueue({ text: 'follow-up', priority: 'next', enqueuedAt: Date.now(), source: 'cli' });
+
+      controller.cancelExecution();
+      await Bun.sleep(0);
+      const queries = controller.history.map(item => item.query);
+      // Let a regressed controller finish even if it started a second approval.
+      controller.respondToApproval('deny');
+      const result = await first;
+      expect(queries).toEqual(['first']);
+      expect(result).toBeUndefined();
+      expect(controller.history[0].status).toBe('interrupted');
+      expect(queue.isEmpty()).toBe(true);
+    });
+
+    test('finishing an interrupted run leaves the next approval cancellable', async () => {
+      const { controller } = createController();
+      const first = controller.runQuery('first');
+      await Bun.sleep(0);
+      controller.cancelExecution();
+      const second = controller.runQuery('second');
+      await first;
+      await Bun.sleep(0);
+      expect(controller.pendingApproval).not.toBeNull();
+      controller.cancelExecution();
+      await second;
+      expect(runs[1].signal?.aborted).toBe(true);
+      expect(controller.history.map(item => item.status)).toEqual(['interrupted', 'interrupted']);
+    });
+
+    test('an interrupted agent cannot reopen an approval or drain the next queue', async () => {
+      const { controller } = createController();
+      const first = controller.runQuery('first');
+      await Bun.sleep(0);
+      controller.cancelExecution();
+      await first;
+      const second = controller.runQuery('second');
+      await Bun.sleep(0);
+      const approval = controller.pendingApproval;
+      runs[1].messageQueue!.enqueue({ text: 'third', priority: 'next', enqueuedAt: Date.now() });
+      expect(runs[0].messageQueue!.dequeueAll()).toEqual([]);
+      expect(runs[1].messageQueue!.length()).toBe(1);
+      const late = runs[0].requestToolApproval!({ tool: 'write_file', args: {} });
+      expect(controller.pendingApproval).toBe(approval);
+      expect(await late).toBe('deny');
+      controller.cancelExecution();
+      await second;
+    });
+
+    test('normal completion still delivers queued input exactly once', async () => {
+      const { controller } = createController();
+      const first = controller.runQuery('first');
+      await Bun.sleep(0);
+      runs[0].messageQueue!.enqueue({ text: 'second', priority: 'next', enqueuedAt: Date.now() });
+      controller.respondToApproval('allow-once');
+      await Bun.sleep(0);
+      controller.respondToApproval('allow-once');
+      await first;
+      expect(controller.history.map(item => item.query)).toEqual(['first', 'second']);
+      expect(controller.history.map(item => item.status)).toEqual(['complete', 'complete']);
+    });
+
     test('clears pendingApproval', async () => {
       const { controller } = createController();
 

@@ -1,7 +1,7 @@
 import { Agent } from '../agent/agent.js';
 import { AgentSdkAgent } from '../agent/agent-sdk-agent.js';
 import type { InMemoryChatHistory } from '../utils/in-memory-chat-history.js';
-import { defaultQueue } from '../utils/message-queue.js';
+import { createMessageQueue } from '../utils/message-queue.js';
 import type {
   AgentConfig,
   AgentEvent,
@@ -54,6 +54,7 @@ export class AgentRunnerController {
   private agentConfig: AgentConfig;
   private readonly inMemoryChatHistory: InMemoryChatHistory;
   private readonly onChange?: ChangeListener;
+  private queue = createMessageQueue();
   private abortController: AbortController | null = null;
   private approvalResolve: ((decision: ApprovalDecision) => void) | null = null;
   private questionResolve: ((answers: UserAnswers) => void) | null = null;
@@ -67,6 +68,10 @@ export class AgentRunnerController {
     this.agentConfig = agentConfig;
     this.inMemoryChatHistory = inMemoryChatHistory;
     this.onChange = onChange;
+  }
+
+  get messageQueue() {
+    return this.queue;
   }
 
   get history(): HistoryItem[] {
@@ -146,6 +151,10 @@ export class AgentRunnerController {
 
   cancelExecution() {
     if (this.abortController) {
+      // An interrupted generator may still hold its queue until it unwinds.
+      // Do not let it consume input typed for the next turn.
+      this.queue.clear();
+      this.queue = createMessageQueue();
       this.abortController.abort();
       this.abortController = null;
     }
@@ -166,7 +175,9 @@ export class AgentRunnerController {
   }
 
   async runQuery(query: string): Promise<RunQueryResult | undefined> {
-    this.abortController = new AbortController();
+    const run = new AbortController();
+    this.abortController = run;
+    const { signal } = run;
     let finalAnswer: string | undefined;
 
     // bash `allow-session` grants are scoped to a single query: prune them at the
@@ -194,17 +205,22 @@ export class AgentRunnerController {
     this.emitChange();
 
     try {
-      const stream = await this.createAgentStream(query);
+      if (signal.aborted) return;
+      const stream = await this.createAgentStream(query, signal);
+      if (signal.aborted) return;
       for await (const event of stream) {
+        if (signal.aborted) return;
         if (event.type === 'done') {
           finalAnswer = (event as DoneEvent).answer;
         }
-        await this.handleEvent(event);
+        await this.handleEvent(event, signal);
       }
 
+      if (signal.aborted) return;
+
       // Post-run: if messages arrived after the agent's last drain, start a new turn
-      if (!defaultQueue.isEmpty()) {
-        const remaining = defaultQueue.dequeueAll();
+      if (!this.queue.isEmpty()) {
+        const remaining = this.queue.dequeueAll();
         const mergedText = remaining.map(m => m.text).join('\n\n');
         return this.runQuery(mergedText);
       }
@@ -214,6 +230,7 @@ export class AgentRunnerController {
       }
       return undefined;
     } catch (error) {
+      if (signal.aborted) return;
       if (error instanceof Error && error.name === 'AbortError') {
         this.markLastProcessing('interrupted');
         this.workingStateValue = { status: 'idle' };
@@ -229,7 +246,7 @@ export class AgentRunnerController {
       this.emitChange();
       return undefined;
     } finally {
-      this.abortController = null;
+      if (this.abortController === run) this.abortController = null;
     }
   }
 
@@ -246,8 +263,7 @@ export class AgentRunnerController {
    * Both expose `run(query) → AsyncGenerator<AgentEvent>`, so the consumer loop
    * is identical.
    */
-  private async createAgentStream(query: string): Promise<AsyncGenerator<AgentEvent>> {
-    const signal = this.abortController?.signal;
+  private async createAgentStream(query: string, signal: AbortSignal): Promise<AsyncGenerator<AgentEvent>> {
     if (this.agentConfig.modelProvider === 'claude-agent-sdk') {
       const allowMetered = isEnvFlagEnabled(process.env.DEXTER_AGENT_SDK_ALLOW_METERED);
       const budgetRaw = process.env.DEXTER_AGENT_SDK_MAX_BUDGET_USD;
@@ -265,7 +281,7 @@ export class AgentRunnerController {
             : undefined,
         maxBudgetUsd,
         allowMetered,
-        requestUserInput: this.requestSdkTextInput,
+        requestUserInput: async prompt => signal.aborted ? null : this.requestSdkTextInput(prompt),
       });
       return agent.run(query);
     }
@@ -273,10 +289,12 @@ export class AgentRunnerController {
     const agent = await Agent.create({
       ...this.agentConfig,
       signal,
-      requestToolApproval: this.requestToolApproval,
-      requestUserInput: this.requestUserInput,
+      requestToolApproval: async request => signal.aborted ? 'deny' : this.requestToolApproval(request),
+      requestUserInput: async request => signal.aborted
+        ? { answers: [], declined: true }
+        : this.requestUserInput(request),
       sessionApprovedTools: this.sessionApprovedTools,
-      messageQueue: defaultQueue,
+      messageQueue: this.queue,
     });
     return agent.run(query, this.inMemoryChatHistory);
   }
@@ -311,7 +329,7 @@ export class AgentRunnerController {
     });
   };
 
-  private async handleEvent(event: AgentEvent) {
+  private async handleEvent(event: AgentEvent, signal: AbortSignal) {
     switch (event.type) {
       case 'thinking':
         this.workingStateValue = { status: 'thinking' };
@@ -406,6 +424,7 @@ export class AgentRunnerController {
         const done = event as DoneEvent;
         if (done.answer) {
           await this.inMemoryChatHistory.saveAnswer(done.answer).catch(() => {});
+          if (signal.aborted) return;
         }
         this.updateLastItem((last) => ({
           ...last,

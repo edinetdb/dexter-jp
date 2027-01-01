@@ -13,7 +13,6 @@ import {
   getSearchProviderDisplayName,
 } from './utils/env.js';
 import { dexterPath } from './utils/paths.js';
-import { defaultQueue } from './utils/message-queue.js';
 import { logger } from './utils/logger.js';
 import {
   AgentRunnerController,
@@ -505,7 +504,7 @@ export async function runCli() {
 
     // If agent is busy, enqueue the message for mid-run injection
     if (agentRunner.isProcessing) {
-      defaultQueue.enqueue({
+      agentRunner.messageQueue.enqueue({
         text: query,
         priority: 'next',
         enqueuedAt: Date.now(),
@@ -579,7 +578,7 @@ export async function runCli() {
         hasInput: editor.getText().trim().length > 0,
         escPendingClear,
         escPendingExit,
-        queueLength: defaultQueue.length(),
+        queueLength: agentRunner.messageQueue.length(),
       });
     }
     if (
