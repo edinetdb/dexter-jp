@@ -117,6 +117,3 @@ export function createMessageQueue(): MessageQueue {
     },
   };
 }
-
-/** Default queue instance for the CLI (single-session). */
-export const defaultQueue: MessageQueue = createMessageQueue();
